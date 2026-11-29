@@ -1,7 +1,7 @@
 import asyncio
 from io import BytesIO
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlencode
 
 import pytest
@@ -236,3 +236,183 @@ def test_online_payment_months_in_breakup_clear_bus_arrears(monkeypatch):
     fee = asyncio.run(server.build_fee_breakup(student, "student-1"))
 
     assert fee["total_fee"] == 0
+
+
+def test_student_quote_includes_dues_and_consecutive_unpaid_future_months(monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 20, tzinfo=tz)
+
+    class Cursor:
+        async def to_list(self, _limit):
+            return [{"status": "success", "paid_for_month": "2027-01"}]
+
+    class Payments:
+        def find(self, _query, _projection):
+            return Cursor()
+
+    monkeypatch.setattr(server, "datetime", FixedDateTime)
+    monkeypatch.setattr(server, "db", type("Database", (), {
+        "payments": Payments(),
+        "concessions": type("Concessions", (), {"find_one": AsyncMock(return_value=None)})(),
+    })())
+    student = {
+        "id": "student-1", "created_at": "2026-11-01T00:00:00+00:00",
+        "academic_year": "2026-27", "class_name": "1", "new_student": "no",
+    }
+
+    quote = asyncio.run(server.student_fee_quote(student, "student-1", ["2026-12", "2027-02"]))
+    assert quote["available_future_months"] == ["2026-12", "2027-02", "2027-03"]
+    assert quote["pending_fee"]["total_fee"] == 2050
+    assert quote["fee"]["total_fee"] == 4050
+    assert quote["fee"]["breakup"]["meta"]["selected_months"] == ["2026-11", "2026-12", "2027-02"]
+
+    for months in (["2027-02"], ["2026-12", "2026-12"], ["2027-04"]):
+        with pytest.raises(server.HTTPException) as error:
+            asyncio.run(server.student_fee_quote(student, "student-1", months))
+        assert error.value.status_code == 400
+
+
+def test_razorpay_verification_uses_captured_order_snapshot_and_is_idempotent(monkeypatch):
+    breakup = {"total": 2000, "meta": {"selected_months": ["2026-11", "2026-12"]}}
+    order = {"student_id": "student-1", "amount": 200000, "breakup": breakup}
+    student = {"id": "student-1"}
+    payments = type("Payments", (), {})()
+    payments.find_one = AsyncMock(return_value=None)
+    payments.insert_one = AsyncMock()
+    students = type("Students", (), {})()
+    students.find_one = AsyncMock(return_value=student)
+    students.update_one = AsyncMock()
+    orders = type("Orders", (), {})()
+    orders.find_one = AsyncMock(return_value=order)
+    monkeypatch.setattr(server, "db", type("Database", (), {
+        "students": students, "payments": payments, "razorpay_orders": orders,
+    })())
+    gateway = Mock()
+    gateway.payment.fetch.return_value = {
+        "order_id": "order-1", "amount": 200000, "currency": "INR", "status": "captured",
+    }
+    monkeypatch.setattr(server, "razorpay_client", gateway)
+    request = server.RazorpayPaymentVerificationRequest(
+        razorpay_payment_id="pay-1", razorpay_order_id="order-1",
+        razorpay_signature="signature", amount=1,
+    )
+    user = {"user_type": "student", "user_id": "student-1"}
+
+    response = asyncio.run(server.verify_razorpay_payment(request, user))
+    recorded = payments.insert_one.await_args.args[0]
+    assert recorded["amount"] == 2000
+    assert recorded["selected_months"] == ["2026-11", "2026-12"]
+    assert response["breakup"] == breakup
+
+    payments.find_one.return_value = recorded
+    repeated = asyncio.run(server.verify_razorpay_payment(request, user))
+    assert repeated["payment_id"] == response["payment_id"]
+    assert payments.insert_one.await_count == 1
+
+    payments.find_one.return_value = None
+    gateway.payment.fetch.return_value["status"] = "authorized"
+    with pytest.raises(server.HTTPException):
+        asyncio.run(server.verify_razorpay_payment(request, user))
+    assert payments.insert_one.await_count == 1
+
+
+def test_advance_order_can_be_created_with_no_pending_dues(monkeypatch):
+    students = type("Students", (), {})()
+    students.find_one = AsyncMock(return_value={"id": "student-1"})
+    orders = type("Orders", (), {})()
+    orders.insert_one = AsyncMock()
+    monkeypatch.setattr(server, "db", type("Database", (), {
+        "students": students, "razorpay_orders": orders,
+    })())
+    breakup = {"meta": {"selected_months": ["2027-01"]}, "total": 1000}
+    quote = AsyncMock(return_value={"fee": {"total_fee": 1000, "breakup": breakup}})
+    monkeypatch.setattr(server, "student_fee_quote", quote)
+    gateway = Mock()
+    gateway.order.create.return_value = {
+        "id": "order-1", "amount": 100000, "currency": "INR",
+        "receipt": "receipt-1", "status": "created",
+    }
+    monkeypatch.setattr(server, "razorpay_client", gateway)
+    user = {"user_type": "student", "user_id": "student-1"}
+    request = server.RazorpayOrderRequest(amount=1000, future_months=["2027-01"])
+
+    response = asyncio.run(server.create_razorpay_order(request, user))
+    assert response["id"] == "order-1"
+    assert orders.insert_one.await_args.args[0]["breakup"] == breakup
+    quote.assert_awaited_once_with({"id": "student-1"}, "student-1", ["2027-01"])
+
+    with pytest.raises(server.HTTPException):
+        asyncio.run(server.create_razorpay_order(
+            server.RazorpayOrderRequest(amount=1, future_months=["2027-01"]), user
+        ))
+    assert gateway.order.create.call_count == 1
+
+
+def test_admin_advance_months_exclude_paid_and_keep_unpaid_or_partial(monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 20, tzinfo=tz)
+
+    payments = [
+        {"status": "success", "selected_months": ["2026-12"],
+         "breakup": {"sum": {"tuition_fee": 1000}}},
+        {"status": "success", "paid_for_month": "2027-01",
+         "breakup": {"sum": {"annual_fee": 1000}}},
+        {"status": "success", "paid_for_month": "2027-02"},
+        {"status": "failed", "paid_for_month": "2027-03"},
+    ]
+
+    class Cursor:
+        async def to_list(self, _limit):
+            return payments
+
+    class Payments:
+        def find(self, _query, _projection):
+            return Cursor()
+
+    student = {
+        "id": "student-1", "created_at": "2026-11-01T00:00:00+00:00",
+        "academic_year": "2026-27", "class_name": "1", "new_student": "no",
+    }
+    students = type("Students", (), {})()
+    students.find_one = AsyncMock(return_value=student)
+    monkeypatch.setattr(server, "datetime", FixedDateTime)
+    monkeypatch.setattr(server, "db", type("Database", (), {
+        "students": students, "payments": Payments(),
+        "concessions": type("Concessions", (), {"find_one": AsyncMock(return_value=None)})(),
+    })())
+
+    response = asyncio.run(server.get_available_advance_months(
+        "student-1", {"user_type": "admin", "user_id": "admin-1"}
+    ))
+    assert response["months"] == ["2027-01", "2027-03", "2027-04", "2027-05"]
+
+
+def test_offline_payment_rejects_already_paid_future_month_even_with_other_dues(monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 20, tzinfo=tz)
+
+    students = type("Students", (), {})()
+    students.find_one = AsyncMock(return_value={"id": "student-1"})
+    payments = type("Payments", (), {})()
+    payments.insert_one = AsyncMock()
+    monkeypatch.setattr(server, "datetime", FixedDateTime)
+    monkeypatch.setattr(server, "db", type("Database", (), {"students": students, "payments": payments})())
+    monkeypatch.setattr(server, "get_admin_doc_or_403", AsyncMock(return_value={"can_record_offline_payment": True}))
+    monkeypatch.setattr(server, "build_fee_breakup", AsyncMock(return_value={
+        "total_fee": 1000, "breakup": {"meta": {"due_months": ["2027-01"], "selected_months": ["2027-01"]}},
+    }))
+
+    with pytest.raises(server.HTTPException) as error:
+        asyncio.run(server.mark_student_paid_offline(
+            "student-1",
+            server.OfflinePaymentRequest(receipt="cash-1", selected_months=["2026-12", "2027-01"]),
+            {"user_type": "admin", "user_id": "admin-1"},
+        ))
+    assert error.value.status_code == 400
+    payments.insert_one.assert_not_awaited()

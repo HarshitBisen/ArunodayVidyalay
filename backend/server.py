@@ -16,6 +16,7 @@ from xml.sax.saxutils import escape
 import bcrypt
 import jwt
 from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 import razorpay
 from openpyxl import Workbook
 from reportlab.lib import colors
@@ -260,6 +261,10 @@ class RazorpayOrderRequest(BaseModel):
     amount: float = Field(..., gt=0)
     currency: str = "INR"
     receipt: Optional[str] = None
+    future_months: List[str] = Field(default_factory=list)
+
+class StudentFeeQuoteRequest(BaseModel):
+    future_months: List[str] = Field(default_factory=list)
 
 class RazorpayPaymentVerificationRequest(BaseModel):
     razorpay_payment_id: str
@@ -1194,6 +1199,10 @@ async def mark_student_paid_offline(student_id: str, request: OfflinePaymentRequ
 
     # Build fee breakup and amount (future months allowed for admin advance payment)
     fee = await build_fee_breakup(student, student_id, requested_months or None, allow_future_months=True)
+    due_months = set(fee.get("breakup", {}).get("meta", {}).get("due_months", []))
+    current_month = month_key(now)
+    if any(month > current_month and month not in due_months for month in requested_months):
+        raise HTTPException(status_code=400, detail="Fee already paid for one of the selected future months")
     billed_months = normalize_month_keys(fee.get("breakup", {}).get("meta", {}).get("selected_months"))
     if not billed_months:
         billed_months = normalize_month_keys(fee.get("breakup", {}).get("meta", {}).get("due_months"))
@@ -1281,6 +1290,51 @@ async def get_student_profile(current_user: dict = Depends(get_current_user)):
 
     return StudentResponse(**student)
 
+async def unpaid_future_months(student: dict, student_id: str, months: List[str]) -> List[str]:
+    if not months:
+        return []
+    fee = await build_fee_breakup(student, student_id, [months[-1]], allow_future_months=True)
+    due_months = set(fee["breakup"]["meta"]["due_months"])
+    return [month for month in months if month in due_months]
+
+@api_router.get("/admin/students/{student_id}/available-advance-months")
+async def get_available_advance_months(student_id: str, current_user: dict = Depends(get_admin_user)):
+    student = await db.students.find_one(active_student_query({"id": student_id}), {"_id": 0})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    current_month = month_start(datetime.now(timezone.utc))
+    months = [month_key(add_months(current_month, offset)) for offset in range(1, 7)]
+    return {"months": await unpaid_future_months(student, student_id, months)}
+
+async def student_fee_quote(student: dict, student_id: str, future_months: List[str]) -> dict:
+    current_month = month_key(datetime.now(timezone.utc))
+    academic_months = month_keys_in_current_academic_year()
+    future_in_year = [month for month in academic_months if month > current_month]
+    pending = await build_fee_breakup(student, student_id)
+    available = await unpaid_future_months(student, student_id, future_in_year)
+
+    normalized = normalize_month_keys(future_months)
+    if len(normalized) != len(future_months) or normalized != available[:len(normalized)]:
+        raise HTTPException(status_code=400, detail="Choose consecutive unpaid future months")
+
+    if normalized:
+        pending_months = pending["breakup"]["meta"]["selected_months"]
+        fee = await build_fee_breakup(
+            student, student_id, pending_months + normalized, allow_future_months=True
+        )
+    else:
+        fee = pending
+    return {"pending_fee": pending, "fee": fee, "available_future_months": available}
+
+@api_router.post("/student/fee-quote")
+async def get_student_fee_quote(request: StudentFeeQuoteRequest, current_user: dict = Depends(get_current_user)):
+    if current_user["user_type"] != "student":
+        raise HTTPException(status_code=403, detail="Student access required")
+    student = await db.students.find_one(active_student_query({"id": current_user["user_id"]}), {"_id": 0})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    return await student_fee_quote(student, current_user["user_id"], request.future_months)
+
 @api_router.post("/razorpay/create-order")
 async def create_razorpay_order(order_request: RazorpayOrderRequest, current_user: dict = Depends(get_current_user)):
     if current_user['user_type'] != 'student':
@@ -1292,12 +1346,8 @@ async def create_razorpay_order(order_request: RazorpayOrderRequest, current_use
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
 
-    now = datetime.now(timezone.utc)
-    current_month = month_key(now)
-    if not await month_has_pending_fee(student, current_user['user_id'], current_month):
-        raise HTTPException(status_code=400, detail="Fee already paid for this month")
-
-    fee = await build_fee_breakup(student, current_user['user_id'])
+    quote = await student_fee_quote(student, current_user['user_id'], order_request.future_months)
+    fee = quote["fee"]
     payable = float(fee.get("total_fee") or 0)
     if payable <= 0:
         raise HTTPException(status_code=400, detail="Invalid payable amount")
@@ -1320,6 +1370,14 @@ async def create_razorpay_order(order_request: RazorpayOrderRequest, current_use
         logger.exception("Razorpay order creation failed for student %s", current_user['user_id'])
         raise HTTPException(status_code=500, detail=f"Razorpay order creation failed: {str(exc)}")
 
+    await db.razorpay_orders.insert_one({
+        "_id": order["id"],
+        "student_id": current_user["user_id"],
+        "amount": int(round(payable * 100)),
+        "breakup": fee["breakup"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+
     return {
         "id": order["id"],
         "amount": order["amount"],
@@ -1340,11 +1398,6 @@ async def verify_razorpay_payment(request: RazorpayPaymentVerificationRequest, c
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
 
-    now = datetime.now(timezone.utc)
-    current_month = month_key(now)
-    if not await month_has_pending_fee(student, current_user['user_id'], current_month):
-        raise HTTPException(status_code=400, detail="Fee already paid for this month")
-
     try:
         razorpay_client.utility.verify_payment_signature({
             "razorpay_order_id": request.razorpay_order_id,
@@ -1355,35 +1408,59 @@ async def verify_razorpay_payment(request: RazorpayPaymentVerificationRequest, c
         logger.exception("Razorpay signature verification failed for student %s", current_user['user_id'])
         raise HTTPException(status_code=400, detail="Payment signature verification failed")
 
-    fee = await build_fee_breakup(student, current_user['user_id'])
-    payable = float(fee.get("total_fee") or 0)
-    if abs(request.amount - payable) > 0.01:
-        raise HTTPException(status_code=400, detail="Amount mismatch")
+    order = await db.razorpay_orders.find_one({"_id": request.razorpay_order_id, "student_id": current_user["user_id"]})
+    if not order:
+        raise HTTPException(status_code=404, detail="Payment order not found")
+    existing = await db.payments.find_one({"_id": request.razorpay_order_id}, {"_id": 0})
+    if existing:
+        if existing.get("transaction_id") != request.razorpay_payment_id:
+            raise HTTPException(status_code=400, detail="Order already has a different payment")
+        return {"message": "Fee payment successful", "payment_id": existing["id"], "breakup": existing["breakup"]}
+    try:
+        gateway_payment = razorpay_client.payment.fetch(request.razorpay_payment_id)
+    except Exception:
+        logger.exception("Razorpay payment lookup failed for student %s", current_user["user_id"])
+        raise HTTPException(status_code=502, detail="Unable to confirm payment with Razorpay")
+    if (
+        gateway_payment.get("order_id") != request.razorpay_order_id
+        or gateway_payment.get("amount") != order["amount"]
+        or gateway_payment.get("currency") != "INR"
+        or gateway_payment.get("status") != "captured"
+    ):
+        raise HTTPException(status_code=400, detail="Payment has not been captured for this order")
 
+    payable = order["amount"] / 100
+    breakup = order["breakup"]
+    selected_months = normalize_month_keys(breakup.get("meta", {}).get("selected_months"))
     payment = FeePayment(
         student_id=current_user['user_id'],
         amount=payable,
         payment_method="Razorpay",
         transaction_id=request.razorpay_payment_id,
-        paid_for_month=current_month,
-        selected_months=normalize_month_keys(
-            (fee.get("breakup") or {}).get("meta", {}).get("selected_months")
-        ),
-        breakup=fee.get("breakup"),
+        paid_for_month=selected_months[0] if selected_months else month_key(datetime.now(timezone.utc)),
+        selected_months=selected_months,
+        breakup=breakup,
     )
     doc = payment.model_dump()
     doc["payment_gateway"] = "Razorpay"
     doc["razorpay_order_id"] = request.razorpay_order_id
     doc["razorpay_signature"] = request.razorpay_signature
     doc["paid_at"] = doc["paid_at"].isoformat()
+    doc["_id"] = request.razorpay_order_id
 
-    await db.payments.insert_one(doc)
+    try:
+        await db.payments.insert_one(doc)
+    except DuplicateKeyError:
+        existing = await db.payments.find_one({"_id": request.razorpay_order_id}, {"_id": 0})
+        if not existing or existing.get("transaction_id") != request.razorpay_payment_id:
+            raise HTTPException(status_code=409, detail="Order already has a different payment")
+        return {"message": "Fee payment successful", "payment_id": existing["id"], "breakup": existing["breakup"]}
     await db.students.update_one(
         active_student_query({"id": current_user['user_id']}),
         {"$set": {"updated_at": datetime.now(timezone.utc).isoformat()}},
     )
 
-    return {"message": "Fee payment successful", "payment_id": payment.id, "breakup": fee.get("breakup")}
+    return {"message": "Fee payment successful", "payment_id": payment.id, "breakup": breakup}
 
 @api_router.post("/student/change-password")
 async def change_password(request: PasswordChangeRequest, current_user: dict = Depends(get_current_user)):
