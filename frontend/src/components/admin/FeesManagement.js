@@ -40,6 +40,7 @@ export default function FeesManagement() {
   const [offlineReceipt, setOfflineReceipt] = useState('');
   const [selectedFeeMonths, setSelectedFeeMonths] = useState([]);
   const [selectedFutureMonths, setSelectedFutureMonths] = useState([]);
+  const [availableFutureMonths, setAvailableFutureMonths] = useState([]);
   const [initialPendingFee, setInitialPendingFee] = useState(null);
   const [offlineNote, setOfflineNote] = useState('');
   const [processingOffline, setProcessingOffline] = useState(false);
@@ -57,16 +58,6 @@ export default function FeesManagement() {
   const currentMonthKey = React.useMemo(() => {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  }, []);
-
-  const nextSixMonths = React.useMemo(() => {
-    const result = [];
-    const now = new Date();
-    for (let i = 1; i <= 6; i++) {
-      const d = new Date(now.getFullYear(), now.getMonth() + i, 1);
-      result.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
-    }
-    return result;
   }, []);
 
   const fetchStudents = useCallback(async () => {
@@ -114,8 +105,15 @@ export default function FeesManagement() {
       setOfflineNote('');
       setSelectedFeeMonths([]);
       setSelectedFutureMonths([]);
+      setAvailableFutureMonths([]);
       setInitialPendingFee(null);
-      const data = await fetchFeeDetails(student, []);
+      const [data, advanceResponse] = await Promise.all([
+        fetchFeeDetails(student, []),
+        canRecordOfflinePayment
+          ? api.get(`/admin/students/${student.id}/available-advance-months`)
+          : Promise.resolve(null),
+      ]);
+      setAvailableFutureMonths(advanceResponse?.data.months || []);
       setInitialPendingFee(Number(data?.total_fee ?? 0));
       setShowFeeModal(true);
     } catch (error) {
@@ -671,7 +669,7 @@ export default function FeesManagement() {
                     ) : (
                       <>
                         <div className="mt-3 flex flex-wrap gap-2">
-                          {nextSixMonths.map((monthValue) => {
+                          {availableFutureMonths.map((monthValue) => {
                             const isSelected = selectedFutureMonths.includes(monthValue);
                             return (
                               <button
@@ -686,6 +684,9 @@ export default function FeesManagement() {
                             );
                           })}
                         </div>
+                        {availableFutureMonths.length === 0 && (
+                          <p className="mt-3 text-xs font-outfit text-gray-600">No unpaid advance months are available in the next six months.</p>
+                        )}
                         {selectedFutureMonths.length > 0 && (
                           <div className="mt-3 text-[11px] font-outfit text-blue-700 sm:text-xs">
                             Advance months: {selectedFutureMonths.map((m) => formatMonthLabel(m)).join(', ')}
