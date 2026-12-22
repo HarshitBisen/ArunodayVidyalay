@@ -667,7 +667,10 @@ async def download_fee_report(
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Fee report"
-    sheet.append(["Enrollment number", "Name", "Class", "Fee paid" if status == "paid" else "Fee pending"])
+    if status == "pending":
+        sheet.append(["Enrollment number", "Name", "Class", "Month", "Bus Fee", "Tuition Fee", "Fee pending"])
+    else:
+        sheet.append(["Enrollment number", "Name", "Class", "Fee paid"])
 
     students = db.students.find(active_student_query({"class_name": {"$in": classes}}), {"_id": 0})
     async for student in students:
@@ -675,14 +678,17 @@ async def download_fee_report(
         pending = float(fee["total_fee"])
         if (pending > 0) != (status == "pending"):
             continue
-        amount = pending
+        student_columns = [str(student.get("enrollment_number") or ""), str(student.get("name") or ""),
+                           str(student.get("class_name") or "")]
         if status == "paid":
             summary = await build_paid_fee_summary(student, student["id"])
-            amount = float(summary["total_paid"])
-        sheet.append([str(student.get("enrollment_number") or ""), str(student.get("name") or ""),
-                      str(student.get("class_name") or ""), amount])
-        for cell in sheet[sheet.max_row][:3]:
-            cell.data_type = "s"
+            rows = [[float(summary["total_paid"])]]
+        else:
+            rows = pending_fee_report_rows(fee)
+        for row in rows:
+            sheet.append(student_columns + row)
+            for cell in sheet[sheet.max_row][:3]:
+                cell.data_type = "s"
 
     output = BytesIO()
     workbook.save(output)
@@ -691,6 +697,35 @@ async def download_fee_report(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="fee-{status}-report.xlsx"'},
     )
+
+
+def pending_fee_report_rows(fee: dict) -> list:
+    components = fee["breakup"]["meta"]["monthly_components"]
+    if not components:
+        components = [{"month": None, "bus_fee": 0, "tuition_fee": 0, "late_fee": 0}]
+
+    cents = lambda amount: round(float(amount) * 100)
+    one_time = sum(cents(fee[key]) for key in ("annual_fee", "admission_fee", "caution_money"))
+    concession = cents(fee["concession"])
+    tuition_total = sum(cents(month["tuition_fee"]) for month in components)
+    tuition_so_far = 0
+    allocated_concession = 0
+    rows = []
+    for index, month in enumerate(components):
+        tuition = cents(month["tuition_fee"])
+        bus = cents(month["bus_fee"])
+        balance = tuition + bus + cents(month["late_fee"]) + (one_time if index == 0 else 0)
+        if fee["concession_percent"] and tuition_total:
+            tuition_so_far += tuition
+            cumulative = round(concession * tuition_so_far / tuition_total)
+            deduction = cumulative - allocated_concession
+        else:
+            deduction = min(concession - allocated_concession, balance)
+        allocated_concession += deduction
+        balance -= deduction
+        if balance:
+            rows.append([month["month"], bus / 100, tuition / 100, balance / 100])
+    return rows
 
 
 @api_router.get("/admin/overview", response_model=dict)
@@ -2420,6 +2455,15 @@ async def build_fee_breakup(student: dict, student_id: str, selected_months: Opt
             "meta": {
                 "due_months": [month_key(month) for month in due_month_list],
                 "selected_months": [month_key(month) for month in selected_due_month_list],
+                "monthly_components": [
+                    {
+                        "month": month_key(month),
+                        "tuition_fee": float(tuition if month_key(month) in tuition_due_keys else 0),
+                        "bus_fee": float(bus_fee if month_key(month) in bus_due_keys else 0),
+                        "late_fee": calculate_late_fee([month], now),
+                    }
+                    for month in selected_due_month_list
+                ],
                 "bus_fee_start_month": month_key(configured_bus_start) if bus_opted == "yes" and distance > 0 else None,
                 "bus_fee_effective_from": month_key(bus_fee_effective_from) if bus_fee_effective_from else None,
                 "period": {
