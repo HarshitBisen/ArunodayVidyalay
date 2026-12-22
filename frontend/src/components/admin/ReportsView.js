@@ -47,7 +47,8 @@ export default function ReportsView() {
       <h1 className="text-4xl font-fredoka font-bold text-sunny-navy mb-8">Reports</h1>
       <div className="rounded-2xl shadow-lg border border-sunny-border p-6 bg-white max-w-3xl">
         <p className="font-outfit text-gray-600 mb-6">
-          Reports use outstanding dues through the current month. Paid amounts match the Fees page paid summary.
+          Reports use outstanding dues through the current month. Pending reports show monthly fees before
+          concessions; the pending total includes other charges and concessions. Paid amounts match the Fees page paid summary.
         </p>
         <div className="flex flex-wrap gap-4 mb-6">
           <div className="flex-1 min-w-[220px]">

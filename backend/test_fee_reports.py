@@ -79,6 +79,11 @@ def report_data(monkeypatch):
     balances = {"1": 1250.5, "2": 0, "3": 0, "4": 0}
     monkeypatch.setattr(server, "build_fee_breakup", AsyncMock(side_effect=lambda student, student_id: {
         "total_fee": balances[student_id],
+        "annual_fee": 0, "admission_fee": 0, "caution_money": 0,
+        "concession": 0, "concession_percent": None,
+        "breakup": {"meta": {"monthly_components": [
+            {"month": "2026-04", "bus_fee": 250.5, "tuition_fee": 1000, "late_fee": 0},
+        ]}},
     }))
     summary = AsyncMock(return_value={"total_paid": 2400.0})
     monkeypatch.setattr(server, "build_paid_fee_summary", summary)
@@ -88,7 +93,8 @@ def report_data(monkeypatch):
 @pytest.mark.parametrize(
     ("status", "expected"),
     [
-        ("pending", [["Enrollment number", "Name", "Class", "Fee pending"], ["AV001", "=Not a formula", "Nursery", 1250.5]]),
+        ("pending", [["Enrollment number", "Name", "Class", "Month", "Bus Fee", "Tuition Fee", "Fee pending"],
+                     ["AV001", "=Not a formula", "Nursery", "2026-04", 250.5, 1000, 1250.5]]),
         ("paid", [["Enrollment number", "Name", "Class", "Fee paid"], ["AV002", "Paid Student", "1", 2400]]),
     ],
 )
@@ -119,6 +125,60 @@ def test_report_requires_admin(report_data):
     params = {"class_name": ["1"], "status": "paid"}
     assert request(params, None)[0] == 401
     assert request(params, "student")[0] == 403
+
+
+def test_pending_report_uses_actual_monthly_dues(monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 7, 20, tzinfo=tz)
+
+    class Cursor:
+        async def to_list(self, _limit):
+            return [
+                {"status": "success", "paid_for_month": "2026-05"},
+                {"status": "success", "paid_for_month": "2026-07",
+                 "breakup": {"sum": {"tuition_fee": 1000}, "meta": {"selected_months": ["2026-07"]}}},
+            ]
+
+    student = {
+        "id": "1", "enrollment_number": "AV001", "name": "Student", "class_name": "1",
+        "created_at": "2026-04-01T00:00:00+00:00", "academic_year": "2026-27",
+        "new_student": "no", "bus_opted": "yes", "distance_school": 2,
+    }
+    monkeypatch.setattr(server, "datetime", FixedDateTime)
+    monkeypatch.setattr(server, "db", type("Database", (), {
+        "students": Students([student]),
+        "payments": type("Payments", (), {"find": lambda self, query, projection: Cursor()})(),
+        "concessions": type("Concessions", (), {"find_one": AsyncMock(return_value={"percent": 10})})(),
+    })())
+
+    response = asyncio.run(server.download_fee_report("pending", ["1"], {"user_type": "admin"}))
+    rows = list(load_workbook(BytesIO(response.body)).active.values)
+    assert rows[1:] == [
+        ("AV001", "Student", "1", "2026-04", 600, 1000, 2500),
+        ("AV001", "Student", "1", "2026-06", 0, 1000, 900),
+        ("AV001", "Student", "1", "2026-07", 600, 0, 650),
+    ]
+    assert sum(row[-1] for row in rows[1:]) == 4050
+
+
+def test_pending_report_fixed_concession_and_one_time_only():
+    fee = {
+        "annual_fee": 1000, "admission_fee": 0, "caution_money": 0,
+        "concession": 1800, "concession_percent": None,
+        "breakup": {"meta": {"monthly_components": [
+            {"month": "2026-04", "bus_fee": 0, "tuition_fee": 1000, "late_fee": 0},
+            {"month": "2026-05", "bus_fee": 600, "tuition_fee": 1000, "late_fee": 0},
+        ]}},
+    }
+    assert server.pending_fee_report_rows(fee) == [
+        ["2026-04", 0, 1000, 200],
+        ["2026-05", 600, 1000, 1600],
+    ]
+    fee["breakup"]["meta"]["monthly_components"] = []
+    fee["concession"] = 0
+    assert server.pending_fee_report_rows(fee) == [[None, 0, 0, 1000]]
 
 
 def test_student_receipt_pdf_is_limited_to_its_owner(monkeypatch):
