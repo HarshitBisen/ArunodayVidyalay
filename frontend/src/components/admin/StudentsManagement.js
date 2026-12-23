@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import api from '@/utils/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import Loader from '@/components/ui/loader';
 
 const getCurrentAcademicYear = () => {
@@ -116,6 +116,9 @@ export default function StudentsManagement() {
   const academicYearOptions = getAcademicYearOptions(3);
 	const busFeeMonthBounds = getCurrentAcademicYearMonthBounds();
 	const busFeeMonthOptions = getCurrentAcademicYearMonthOptions();
+	const now = new Date();
+	const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+	const separationMonthOptions = busFeeMonthOptions.filter(({ value }) => value >= currentMonth);
 	const busServiceMonthOptions = getBusServiceMonthOptions();
 	const admissionMonthBounds = getAdmissionMonthBounds();
 	const admissionMonthOptions = getAdmissionMonthOptions();
@@ -134,6 +137,10 @@ export default function StudentsManagement() {
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showStudentPassword, setShowStudentPassword] = useState(false);
   const [selectedStudent, setSelectedStudent] = useState(null);
+  const [studentToDeactivate, setStudentToDeactivate] = useState(null);
+  const [separationMonth, setSeparationMonth] = useState('');
+  const [separationReason, setSeparationReason] = useState('');
+  const [deactivating, setDeactivating] = useState(false);
 	const [busPaidMonths, setBusPaidMonths] = useState([]);
 	const [monthlyBusOverrides, setMonthlyBusOverrides] = useState({});
   const [currentPage, setCurrentPage] = useState(1);
@@ -304,15 +311,33 @@ export default function StudentsManagement() {
     }
   };
 
-  const handleDelete = async (id) => {
-    if (!window.confirm('Are you sure you want to make this student inactive?')) return;
+  const handleDelete = async (e) => {
+    e.preventDefault();
+    if (deactivating || !studentToDeactivate) return;
+    if (!isMonthInCurrentAcademicYear(separationMonth) || separationMonth < currentMonth || !separationReason.trim()) {
+      toast.error('Select a separation month from the current month to March and enter a reason');
+      return;
+    }
+    setDeactivating(true);
     try {
-      await api.delete(`/admin/students/${id}`);
+      await api.delete(`/admin/students/${studentToDeactivate.id}`, {
+        data: { separation_month: separationMonth, separation_reason: separationReason.trim() },
+      });
       toast.success('Student deactivated successfully');
+      setStudentToDeactivate(null);
       fetchStudents();
     } catch (error) {
-      toast.error('Failed to deactivate student');
+      const detail = error.response?.data?.detail;
+      toast.error(typeof detail === 'string' ? detail : 'Failed to deactivate student');
+    } finally {
+      setDeactivating(false);
     }
+  };
+
+  const openDeactivateModal = (student) => {
+    setSeparationMonth('');
+    setSeparationReason('');
+    setStudentToDeactivate(student);
   };
 
   const handleResetPassword = async (e) => {
@@ -973,8 +998,9 @@ export default function StudentsManagement() {
                         <Key size={18} />
                       </button>
                       <button
-                        onClick={() => handleDelete(student.id)}
+                        onClick={() => openDeactivateModal(student)}
                         className="text-red-500 hover:text-red-700"
+                        aria-label={`Deactivate ${student.name}`}
                         data-testid={`delete-student-${student.id}`}
                       >
                         <Trash2 size={18} />
@@ -1000,6 +1026,58 @@ export default function StudentsManagement() {
           </div>
         </div>
       )}
+
+      <Dialog open={!!studentToDeactivate} onOpenChange={(open) => {
+        if (!open && !deactivating) setStudentToDeactivate(null);
+      }}>
+        <DialogContent className="max-w-md" data-testid="deactivate-student-modal">
+          <DialogHeader>
+            <DialogTitle>Deactivate Student</DialogTitle>
+            <DialogDescription>
+              {studentToDeactivate?.name} will become inactive immediately. Fees stop from the current month,
+              even if a future separation month is selected. Existing payments remain unchanged.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleDelete} className="space-y-4">
+            <div>
+              <label htmlFor="separation-month" className="block font-outfit font-medium text-gray-700 mb-1 text-sm">
+                Effective month of separation *
+              </label>
+              <select
+                id="separation-month"
+                className="w-full rounded-md border border-sunny-border bg-white px-3 py-2 font-outfit"
+                value={separationMonth}
+                onChange={(e) => setSeparationMonth(e.target.value)}
+                required
+                disabled={deactivating}
+              >
+                <option value="">Select month</option>
+                {separationMonthOptions.map(({ value, label }) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="separation-reason" className="block font-outfit font-medium text-gray-700 mb-1 text-sm">
+                Reason *
+              </label>
+              <textarea
+                id="separation-reason"
+                className="w-full rounded-md border border-sunny-border bg-white px-3 py-2 font-outfit"
+                value={separationReason}
+                onChange={(e) => setSeparationReason(e.target.value)}
+                required
+                disabled={deactivating}
+                rows={3}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setStudentToDeactivate(null)} disabled={deactivating}>Cancel</Button>
+              <Button type="submit" disabled={deactivating}>{deactivating ? 'Submitting...' : 'Submit'}</Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
 
 	      {/* Edit Modal */}
 	      <Dialog open={showEditModal} onOpenChange={setShowEditModal}>
