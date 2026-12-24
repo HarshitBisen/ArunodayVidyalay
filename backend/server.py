@@ -157,6 +157,22 @@ class StudentUpdate(BaseModel):
     admission_month: Optional[str] = None
     academic_year: Optional[str] = None
 
+class StudentSeparationRequest(BaseModel):
+    separation_month: str
+    separation_reason: str
+
+    @model_validator(mode="after")
+    def validate_separation(self):
+        normalized_month = normalize_month_key(self.separation_month)
+        current_month = month_key(datetime.now(timezone.utc))
+        if normalized_month not in month_keys_in_current_academic_year() or normalized_month < current_month:
+            raise ValueError("Separation month must be between the current month and the end of the academic year")
+        self.separation_month = normalized_month
+        self.separation_reason = self.separation_reason.strip()
+        if not self.separation_reason:
+            raise ValueError("Separation reason is required")
+        return self
+
 class BusServiceOverridesRequest(BaseModel):
     overrides: dict[str, Optional[bool]] = Field(default_factory=dict)
 
@@ -924,19 +940,22 @@ async def update_student(student_id: str, student_data: StudentUpdate, current_u
     return StudentResponse(**updated_student)
 
 @api_router.delete("/admin/students/{student_id}")
-async def deactivate_student(student_id: str, current_user: dict = Depends(get_admin_user)):
+async def deactivate_student(student_id: str, separation: StudentSeparationRequest, current_user: dict = Depends(get_admin_user)):
+    now = datetime.now(timezone.utc)
     result = await db.students.update_one(
         active_student_query({"id": student_id}),
-        {"$set": {"active": False, "updated_at": datetime.now(timezone.utc).isoformat()}},
+        {"$set": {
+            "active": False,
+            "separation_month": separation.separation_month,
+            "separation_reason": separation.separation_reason,
+            "separated_at": now.isoformat(),
+            "fee_charge_stop_month": month_key(now),
+            "updated_at": now.isoformat(),
+        }},
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Student not found")
 
-    # Deactivate related payments so they no longer surface on fee pages/reports.
-    await db.payments.update_many(
-        {"student_id": student_id},
-        {"$set": {"active": False}},
-    )
     return {"message": "Student deactivated successfully"}
 
 @api_router.post("/admin/students/{student_id}/reset-password")
@@ -1192,11 +1211,21 @@ async def get_all_payments(class_name: Optional[str] = None, month: Optional[str
             if month_or_clauses:
                 query_parts.append({"$or": month_or_clauses})
 
-    # Class filter: resolve student ids for the given class(es)
+    # Include historical payments previously deactivated with their students.
+    inactive_students = await db.students.find(
+        {"active": False}, {"_id": 0, "id": 1}
+    ).to_list(None)
+    inactive_student_ids = [student["id"] for student in inactive_students if student.get("id")]
+    query_parts.append({"$or": [
+        {"active": {"$ne": False}},
+        {"student_id": {"$in": inactive_student_ids}},
+    ]})
+
+    # Class filter: resolve student ids for the given class(es), including separated students.
     if class_name:
         classes = [c.strip() for c in str(class_name).split(",") if c.strip()]
         if classes:
-            students_cursor = await db.students.find({**active_student_query(), "class_name": {"$in": classes}}, {"_id": 0, "id": 1}).to_list(2000)
+            students_cursor = await db.students.find({"class_name": {"$in": classes}}, {"_id": 0, "id": 1}).to_list(None)
             student_ids = [s.get("id") for s in students_cursor if s.get("id")]
             if not student_ids:
                 return []
@@ -1210,9 +1239,16 @@ async def get_all_payments(class_name: Optional[str] = None, month: Optional[str
     else:
         final_query = {"$and": query_parts}
 
-    payments = await db.payments.find(active_payment_query(final_query), {"_id": 0}).to_list(1000)
+    payments = await db.payments.find(final_query, {"_id": 0}).to_list(1000)
+    student_ids = list({payment["student_id"] for payment in payments if payment.get("student_id")})
+    students = await db.students.find(
+        {"id": {"$in": student_ids}},
+        {"_id": 0, "id": 1, "name": 1, "roll_number": 1, "class_name": 1},
+    ).to_list(None)
+    students_by_id = {student["id"]: student for student in students}
     for payment in payments:
         payment['paid_at'] = payment['paid_at'].isoformat() if isinstance(payment['paid_at'], datetime) else payment['paid_at']
+        payment["student"] = students_by_id.get(payment.get("student_id"))
     return payments
 
 
@@ -1226,11 +1262,16 @@ async def mark_student_paid_offline(student_id: str, request: OfflinePaymentRequ
     student = await db.students.find_one({"id": student_id}, {"_id": 0})
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
+    if student.get("active") is False and not student.get("fee_charge_stop_month"):
+        raise HTTPException(status_code=400, detail="Cannot record fees for a previously deactivated student without a fee cutoff")
 
     now = datetime.now(timezone.utc)
     requested_months = normalize_month_keys(request.selected_months)
     if not requested_months and request.paid_for_month:
         requested_months = normalize_month_keys([request.paid_for_month])
+    stop_month = student.get("fee_charge_stop_month") if student.get("active") is False else None
+    if stop_month and any(month >= stop_month for month in requested_months):
+        raise HTTPException(status_code=400, detail="Fees are not charged from the separation processing month")
 
     # Build fee breakup and amount (future months allowed for admin advance payment)
     fee = await build_fee_breakup(student, student_id, requested_months or None, allow_future_months=True)
@@ -2155,6 +2196,18 @@ async def build_fee_breakup(student: dict, student_id: str, selected_months: Opt
             if sm_dt is not None and sm_dt > current_month:
                 upper_bound = max(upper_bound, sm_dt)
 
+    fee_now = now
+    stop_month = None
+    if student.get("active") is False and student.get("fee_charge_stop_month"):
+        stop_month = month_key_to_datetime(student["fee_charge_stop_month"])
+        if stop_month is None:
+            raise ValueError("Invalid student fee charge stop month")
+        upper_bound = min(upper_bound, add_months(stop_month, -1))
+        separated_at = student.get("separated_at")
+        if not separated_at:
+            raise ValueError("Missing student separation timestamp")
+        fee_now = datetime.fromisoformat(str(separated_at).replace("Z", "+00:00"))
+
     join_month = month_start(created_at)
 
     # Existing records without admission_month continue using created_at month.
@@ -2266,7 +2319,8 @@ async def build_fee_breakup(student: dict, student_id: str, selected_months: Opt
     if configured_bus_start < base_due_month:
         configured_bus_start = base_due_month
 
-    if student.get("new_student") == 'yes' and is_within_academic_year(created_at):
+    one_time_fees_accrued = stop_month is None or base_due_month < stop_month
+    if one_time_fees_accrued and student.get("new_student") == 'yes' and academic_year_for(created_at) == academic_year_for(fee_now):
         admission_paid = any(
             float(payment_breakup_sum(payment).get("admission_fee", 0) or 0) > 0
             for payment in payments
@@ -2290,7 +2344,7 @@ async def build_fee_breakup(student: dict, student_id: str, selected_months: Opt
             annual_paid = True
             break
 
-    annual = 0 if annual_paid else 1000
+    annual = 0 if annual_paid or not one_time_fees_accrued else 1000
     total += annual
 
     bus_opted = str(student.get("bus_opted") or "").strip().lower()
@@ -2387,13 +2441,13 @@ async def build_fee_breakup(student: dict, student_id: str, selected_months: Opt
     total += bus_fee_total
 
     # Late fee applies only to non-exempt due months; current month starts on the 16th.
-    late_fee = calculate_late_fee(selected_due_month_list, now) if len(selected_due_month_list) > 0 else 0.0
+    late_fee = calculate_late_fee(selected_due_month_list, fee_now) if len(selected_due_month_list) > 0 else 0.0
     total += late_fee
 
     try:
         class_num = int(class_name)
         is_existing_class_7 = str(student.get("new_student") or "").strip().lower() == "no" and class_num == 7
-        if class_num >= 6 and not is_existing_class_7:
+        if one_time_fees_accrued and class_num >= 6 and not is_existing_class_7:
             caution_paid = any(
                 float(payment_breakup_sum(payment).get("caution_money", 0) or 0) > 0
                 for payment in payments
@@ -2460,7 +2514,7 @@ async def build_fee_breakup(student: dict, student_id: str, selected_months: Opt
                         "month": month_key(month),
                         "tuition_fee": float(tuition if month_key(month) in tuition_due_keys else 0),
                         "bus_fee": float(bus_fee if month_key(month) in bus_due_keys else 0),
-                        "late_fee": calculate_late_fee([month], now),
+                        "late_fee": calculate_late_fee([month], fee_now),
                     }
                     for month in selected_due_month_list
                 ],

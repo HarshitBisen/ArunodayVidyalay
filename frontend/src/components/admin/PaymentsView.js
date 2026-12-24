@@ -159,7 +159,7 @@ export default function PaymentsView() {
   const subsItems = selectedPayment?.breakup?.subs || null;
   const breakupTotal = selectedPayment?.breakup?.total;
   const concessionMeta = selectedPayment?.breakup?.meta?.concession || null;
-  const selectedStudent = selectedPayment ? students[selectedPayment.student_id] || {} : {};
+  const selectedStudent = selectedPayment ? selectedPayment.student || students[selectedPayment.student_id] || {} : {};
 
   const pagedPayments = payments.slice((currentPage - 1) * 10, currentPage * 10);
   const totalPages = Math.ceil(payments.length / 10);
@@ -365,7 +365,7 @@ export default function PaymentsView() {
               </thead>
               <tbody>
                 {pagedPayments.map((payment) => {
-                  const student = students[payment.student_id] || {};
+                  const student = payment.student || students[payment.student_id] || {};
                   return (
                     <tr key={payment.id} className="border-t hover:bg-gray-50" data-testid={`payment-row-${payment.id}`}>
                       <td className="font-outfit text-gray-900 py-3 px-4">{payment.transaction_id}</td>
